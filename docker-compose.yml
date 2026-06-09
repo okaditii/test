@@ -1,0 +1,247 @@
+# ==========================================================================
+# docker-compose.yml — AI Calling Platform (Astrike) Infrastructure
+# ==========================================================================
+#
+# Services:
+#   asterisk  — Asterisk PBX with ARI, PJSIP, and AudioSocket
+#   backend   — Python FastAPI backend (call control, AI, AudioSocket server)
+#   postgres  — PostgreSQL 16 database
+#   redis     — Redis 7 for caching, pub/sub, and session state
+#
+# Network:
+#   astrike-net — isolated bridge network for inter-service communication
+#
+# Usage:
+#   docker compose up -d            # start all services
+#   docker compose logs -f backend  # tail backend logs
+#   docker compose down -v          # stop and remove volumes
+#
+# ==========================================================================
+
+services:
+
+  # ========================================================================
+  # ASTERISK — SIP PBX with ARI control plane
+  # ========================================================================
+  # Uses the mlan/asterisk image which provides a full Asterisk installation.
+  # All config files are bind-mounted from ./asterisk/ into the container.
+  #
+  # Ports:
+  #   5060/udp   — SIP signalling (PJSIP)
+  #   8088/tcp   — ARI HTTP + WebSocket
+  #   10000-10050/udp — RTP media
+  # ========================================================================
+  asterisk:
+    image: mlan/asterisk
+    container_name: asterisk
+    restart: unless-stopped
+    ports:
+      # SIP signalling — UDP only for MVP (add TCP/TLS in production)
+      - "5060:5060/udp"
+      # ARI HTTP API and WebSocket — only expose for local dev
+      # In production, keep this internal to the Docker network only
+      - "8088:8088/tcp"
+      # RTP media port range — must match rtp.conf
+      - "10000-10050:10000-10050/udp"
+    volumes:
+      # ---------- Asterisk configuration files ----------
+      # Each config file is mounted individually so the container's
+      # default configs for other files are preserved.
+      - ./asterisk/asterisk.conf:/etc/asterisk/asterisk.conf:ro
+      - ./asterisk/modules.conf:/etc/asterisk/modules.conf:ro
+      - ./asterisk/http.conf:/etc/asterisk/http.conf:ro
+      - ./asterisk/ari.conf:/etc/asterisk/ari.conf:ro
+      - ./asterisk/pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ./asterisk/extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./asterisk/rtp.conf:/etc/asterisk/rtp.conf:ro
+      # ---------- Persistent data ----------
+      # Recordings directory — shared with backend for playback/storage
+      - asterisk-recordings:/var/spool/asterisk/recording
+      # Asterisk logs
+      - asterisk-logs:/var/log/asterisk
+    networks:
+      - astrike-net
+    # Asterisk needs NET_ADMIN for some network operations and
+    # SYS_PTRACE for debugging. Remove SYS_PTRACE in production.
+    cap_add:
+      - NET_ADMIN
+      - SYS_PTRACE
+    environment:
+      # Timezone for correct log timestamps
+      - TZ=UTC
+    healthcheck:
+      # Check that Asterisk is running and ARI is responsive
+      test: ["CMD-SHELL", "asterisk -rx 'core show version' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 15s
+    depends_on:
+      - backend
+
+  # ========================================================================
+  # BACKEND — Python FastAPI application
+  # ========================================================================
+  # The brains of the platform. Connects to:
+  #   • Asterisk ARI (HTTP + WebSocket) for call control
+  #   • PostgreSQL for persistent data (calls, campaigns, contacts)
+  #   • Redis for caching, pub/sub, real-time state
+  #
+  # Also runs an AudioSocket TCP server on port 9092 that Asterisk
+  # streams real-time call audio to for AI processing.
+  #
+  # Ports:
+  #   8000/tcp — FastAPI HTTP API
+  #   9092/tcp — AudioSocket server (internal only)
+  # ========================================================================
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: backend
+    restart: unless-stopped
+    ports:
+      # FastAPI HTTP API — exposed for development
+      - "8000:8000/tcp"
+      # AudioSocket is internal-only; Asterisk connects to backend:9092
+      # on the Docker network. We don't publish it to the host.
+    expose:
+      - "9092"
+    volumes:
+      # Mount source code for hot-reload during development.
+      # In production, remove this and rely on the baked-in image.
+      - ./src:/app/src:ro
+      # Shared recordings volume (read access for playback/upload)
+      - asterisk-recordings:/app/recordings:ro
+    networks:
+      - astrike-net
+    environment:
+      # ---------- ARI connection ----------
+      - ARI_HOST=asterisk
+      - ARI_PORT=8088
+      - ARI_USERNAME=astrike
+      - ARI_PASSWORD=astrike_secret
+      - ARI_APP=ai-calls
+
+      # ---------- AudioSocket ----------
+      - AUDIOSOCKET_HOST=0.0.0.0
+      - AUDIOSOCKET_PORT=9092
+
+      # ---------- PostgreSQL ----------
+      - DATABASE_URL=postgresql://astrike:astrike_pass@postgres:5432/astrike_db
+
+      # ---------- Redis ----------
+      - REDIS_URL=redis://redis:6379/0
+
+      # ---------- Application ----------
+      - APP_ENV=development
+      - LOG_LEVEL=info
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # ========================================================================
+  # POSTGRES — Relational database
+  # ========================================================================
+  # Stores persistent data: call records, campaigns, contacts, users, etc.
+  # Data is persisted in a named volume so it survives container restarts.
+  # ========================================================================
+  postgres:
+    image: postgres:16-alpine
+    container_name: astrike-postgres
+    restart: unless-stopped
+    ports:
+      # Expose for local development tools (DBeaver, pgAdmin, psql).
+      # Remove or restrict in production.
+      - "5432:5432/tcp"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Optional: mount init scripts to create schemas on first boot
+      # - ./db/init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - astrike-net
+    environment:
+      POSTGRES_DB: astrike_db
+      POSTGRES_USER: astrike
+      POSTGRES_PASSWORD: astrike_pass
+      # Performance tuning (conservative defaults for MVP)
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=en_US.UTF-8"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U astrike -d astrike_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ========================================================================
+  # REDIS — In-memory data store
+  # ========================================================================
+  # Used for:
+  #   • Caching (AI model responses, TTS audio)
+  #   • Pub/Sub (real-time call state events to the API layer)
+  #   • Session/state storage (active call states, rate limiting)
+  # ========================================================================
+  redis:
+    image: redis:7-alpine
+    container_name: astrike-redis
+    restart: unless-stopped
+    ports:
+      # Expose for local development tools (redis-cli, RedisInsight).
+      # Remove or restrict in production.
+      - "6379:6379/tcp"
+    volumes:
+      - redis-data:/data
+    networks:
+      - astrike-net
+    command: >
+      redis-server
+      --save 60 1000
+      --loglevel notice
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+# ==========================================================================
+# NETWORKS
+# ==========================================================================
+networks:
+  astrike-net:
+    name: astrike-net
+    driver: bridge
+    # Explicit subnet for predictable addressing (optional)
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+
+# ==========================================================================
+# VOLUMES
+# ==========================================================================
+volumes:
+  # PostgreSQL persistent data
+  postgres-data:
+    name: astrike-postgres-data
+
+  # Redis persistent data (RDB snapshots)
+  redis-data:
+    name: astrike-redis-data
+
+  # Asterisk recordings — shared between asterisk and backend
+  asterisk-recordings:
+    name: astrike-recordings
+
+  # Asterisk logs
+  asterisk-logs:
+    name: astrike-asterisk-logs
