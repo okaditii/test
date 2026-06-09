@@ -28,6 +28,8 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         gcc \
         libpq-dev \
+        openssl \
+        ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Create a virtualenv so we can cleanly copy it to the runtime stage
@@ -41,6 +43,10 @@ COPY requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r /tmp/requirements.txt
 
+# Copy the prisma schema file for client generation
+COPY prisma/ /tmp/prisma/
+RUN prisma generate --schema=/tmp/prisma/schema.prisma
+
 # ------------------------------------------------------------------
 # Stage 2: Runtime — lean production image
 # ------------------------------------------------------------------
@@ -51,11 +57,13 @@ LABEL maintainer="astrike-team" \
       description="AI Calling Platform — Python Backend" \
       version="0.1.0"
 
-# Runtime-only OS dependencies (libpq for psycopg2, etc.)
+# Runtime-only OS dependencies (libpq for psycopg2, openssl for prisma client, etc.)
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         libpq5 \
         curl \
+        openssl \
+        ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Prevent Python from writing .pyc files and enable unbuffered output
@@ -73,8 +81,9 @@ RUN groupadd --gid 1000 appuser && \
 # Application directory
 WORKDIR /app
 
-# Copy application source code
+# Copy application source code and prisma schema
 COPY src/ ./src/
+COPY prisma/ ./prisma/
 
 # Create directories for runtime data (recordings, logs, etc.)
 RUN mkdir -p /app/recordings /app/logs && \
